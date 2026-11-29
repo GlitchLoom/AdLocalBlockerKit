@@ -15,7 +15,7 @@ Owner: `core-engineer` agent.
 | `UDPPacket.swift` | IPv4/IPv6 + UDP packets: parsing, reply, serialization with checksums |
 | `DNSQuery.swift` | First question of a DNS query; block responses (`nullIP` / `nxdomain`) |
 | `DNSResponse.swift` | Read-only DNS response parsing (rcode, TC, answers with compressed names); `DNSRecord`, type and rcode names |
-| `Bytes.swift` | Internal big-endian helpers and Internet checksum |
+| `Bytes.swift` | Big-endian helpers, Internet checksum, shared IP wrapping/pseudo-header checksum (internal); `IPPacket` protocol sniffing (public) |
 
 ## Public API (contract towards the upper layers)
 - `DomainName.normalize(_:) -> String?`
@@ -27,6 +27,7 @@ Owner: `core-engineer` agent.
   `totalDomains`, `.empty`; `FilterSource(id:domains:exceptions:schedule:)`;
   `FilterDecision` (`allow`, `allowlisted`, `block(BlockReason)`); `BlockReason.identifier`
 - `UDPPacket`: `init?(parsing:)`, `reply(with:)`, `serialized()`
+- `IPPacket.ipProtocol(of:) -> UInt8?` (IPv4 protocol / IPv6 next header), `IPPacket.tcp`, `IPPacket.udp`
 - `DNSQuery`: `init?(payload:)`, `name`, `type`, `blockedResponse(mode:)`
 - `DNSResponse(payload:maximumAnswers:)`: `id`, `responseCode`, `isTruncated`, `answers: [DNSRecord]`;
   `DNSResponse.ipv6String(_:)`; `DNSRecord(name:type:ttl:value:)` (Codable)

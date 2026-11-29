@@ -114,54 +114,13 @@ public struct UDPPacket: Equatable, Sendable {
         appendBE16(&udp, 0)                          // checksum placeholder, filled in below
         udp.append(contentsOf: payload)
 
-        // Pseudo-header for the UDP checksum: IPv4 (RFC 768) is src, dst, zero, protocol,
-        // UDP length (16 bits); IPv6 (RFC 8200 §8.1) is src, dst, UDP length (32 bits),
-        // three zero bytes, next header.
-        var pseudo = [UInt8]()
-        pseudo.append(contentsOf: source)
-        pseudo.append(contentsOf: destination)
-        switch version {
-        case .v4:
-            pseudo.append(0)
-            pseudo.append(17)
-            appendBE16(&pseudo, UInt16(udpLength))
-        case .v6:
-            appendBE32(&pseudo, UInt32(udpLength))
-            pseudo.append(contentsOf: [0, 0, 0, 17])
-        }
-        var checksum = InternetChecksum.finish(InternetChecksum.accumulate(udp, into: InternetChecksum.accumulate(pseudo)))
+        var checksum = IPSerialization.transportChecksum(udp, version: version, source: source,
+                                                         destination: destination, protocolNumber: IPPacket.udp)
         // A computed 0 is sent as 0xFFFF: in UDP a zero checksum means "no checksum".
         if checksum == 0 { checksum = 0xFFFF }
         udp[6] = UInt8(checksum >> 8)
         udp[7] = UInt8(checksum & 0xFF)
-
-        var out = [UInt8]()
-        switch version {
-        case .v4:
-            out.reserveCapacity(20 + udpLength)
-            out.append(0x45)                         // version 4, IHL 5 (20 bytes)
-            out.append(0)                            // DSCP/ECN
-            appendBE16(&out, UInt16(20 + udpLength)) // total length
-            appendBE16(&out, 0)                      // identification
-            appendBE16(&out, 0x4000)                 // Don't Fragment
-            out.append(64)                           // TTL
-            out.append(17)                           // UDP
-            appendBE16(&out, 0)                      // checksum (computed below)
-            out.append(contentsOf: source)
-            out.append(contentsOf: destination)
-            let headerChecksum = InternetChecksum.checksum(out)
-            out[10] = UInt8(headerChecksum >> 8)
-            out[11] = UInt8(headerChecksum & 0xFF)
-        case .v6:
-            out.reserveCapacity(40 + udpLength)
-            out.append(contentsOf: [0x60, 0, 0, 0])  // version 6, traffic class 0, flow label 0
-            appendBE16(&out, UInt16(udpLength))      // payload length
-            out.append(17)                           // next header
-            out.append(64)                           // hop limit
-            out.append(contentsOf: source)
-            out.append(contentsOf: destination)
-        }
-        out.append(contentsOf: udp)
-        return out
+        return IPSerialization.wrap(udp, version: version, source: source,
+                                    destination: destination, protocolNumber: IPPacket.udp)
     }
 }
