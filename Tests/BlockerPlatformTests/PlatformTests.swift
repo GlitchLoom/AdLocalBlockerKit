@@ -46,13 +46,13 @@ private func temporaryContainer() -> SharedContainer {
     }
 
     @Test func forwardsOtherDomains() {
-        guard case let .forward(payload, request, domain, type, allowlisted) = processor.process(ipPacket("www.apple.com")) else {
+        guard case let .forward(payload, request, parsed, allowlisted) = processor.process(ipPacket("www.apple.com")) else {
             Issue.record("atteso inoltro"); return
         }
         #expect(payload == query("www.apple.com"))
         #expect(request.destinationPort == 53)
-        #expect(domain == "www.apple.com")
-        #expect(type == 1)
+        #expect(parsed?.name == "www.apple.com")
+        #expect(parsed?.type == 1)
         #expect(!allowlisted)
     }
 
@@ -190,7 +190,9 @@ private func temporaryContainer() -> SharedContainer {
         let queue = DispatchQueue(label: "test")
         let resolver = UDPUpstreamResolver(host: "1.1.1.1", queue: queue)
         let response: [UInt8] = try await withCheckedThrowingContinuation { continuation in
-            resolver.resolve(query("www.apple.com")) { continuation.resume(with: $0) }
+            queue.async {
+                resolver.resolve(query("www.apple.com")) { continuation.resume(with: $0.map(\.message)) }
+            }
         }
         #expect(response[0] == 0x12 && response[1] == 0x34)
         #expect(response[2] & 0x80 != 0)
