@@ -35,6 +35,11 @@ public struct DNSQuery: Equatable, Sendable {
     public let name: String
     public let type: UInt16
     public let qclass: UInt16
+    /// The requestor's UDP payload size advertised by an EDNS OPT record (RFC 6891 §6.1.2):
+    /// the CLASS field of the first record of type 41 with the root owner name found in the
+    /// additional section. `nil` when there is no OPT record or the sections after the first
+    /// question cannot be walked. The raw value is kept (it may be below 512).
+    public let ednsUDPPayloadSize: Int?
 
     /// Raw bytes of the first question (QNAME + QTYPE + QCLASS), echoed back verbatim in
     /// synthesized responses as RFC 1035 requires.
@@ -44,8 +49,9 @@ public struct DNSQuery: Equatable, Sendable {
     ///
     /// Returns `nil` when the message is shorter than a header, is a response (QR set), has no
     /// question, uses a compression pointer in the question name (never legitimate in a query),
-    /// exceeds the 255-byte name limit, or is truncated. Any further sections (e.g. an EDNS
-    /// OPT record in ARCOUNT) are ignored.
+    /// exceeds the 255-byte name limit, or is truncated. The remaining sections are only walked,
+    /// leniently, to find an EDNS OPT record: a malformed tail sets `ednsUDPPayloadSize` to
+    /// `nil` but never fails the parse.
     public init?(payload p: [UInt8]) {
         guard p.count >= 12 else { return nil }
         let flags = readBE16(p, 2)
@@ -76,6 +82,95 @@ public struct DNSQuery: Equatable, Sendable {
         self.type = readBE16(p, index)
         self.qclass = readBE16(p, index + 2)
         self.questionSection = Array(p[12..<(index + 4)])
+        self.ednsUDPPayloadSize = Self.findEDNSPayloadSize(p, afterFirstQuestion: index + 4)
+    }
+
+    /// The largest DNS response, in bytes, this client accepts over UDP: the EDNS payload size,
+    /// or 512 without EDNS. Values below 512 count as 512 (RFC 6891 §6.2.5).
+    public var maxUDPResponseSize: Int {
+        max(512, ednsUDPPayloadSize ?? 512)
+    }
+
+    /// Walks the remaining questions and the answer, authority and additional records, and
+    /// returns the CLASS of the first OPT record in the additional section. Returns `nil` on
+    /// any bounds violation. Every record consumes at least 11 bytes, so the walk is bounded
+    /// by the payload length whatever the counts say. No allocations.
+    private static func findEDNSPayloadSize(_ p: [UInt8], afterFirstQuestion start: Int) -> Int? {
+        let questions = Int(readBE16(p, 4))
+        let answers = Int(readBE16(p, 6))
+        let authorities = Int(readBE16(p, 8))
+        let additionals = Int(readBE16(p, 10))
+        guard additionals > 0 else { return nil }
+
+        var index = start
+        for _ in 1..<questions {
+            guard let end = skipName(p, from: index), end + 4 <= p.count else { return nil }
+            index = end + 4
+        }
+        let total = answers + authorities + additionals
+        for record in 0..<total {
+            let isRootOwner = index < p.count && p[index] == 0
+            guard let nameEnd = skipName(p, from: index), nameEnd + 10 <= p.count else { return nil }
+            let type = readBE16(p, nameEnd)
+            let rdLength = Int(readBE16(p, nameEnd + 8))
+            if record >= answers + authorities, type == 41, isRootOwner {
+                return Int(readBE16(p, nameEnd + 2))
+            }
+            index = nameEnd + 10 + rdLength
+            guard index <= p.count else { return nil }
+        }
+        return nil
+    }
+
+    /// Returns the offset just past an encoded name starting at `index` (labels ending with a
+    /// zero byte, or a 2-byte compression pointer). Pointers are not followed: the length of a
+    /// name in the message does not depend on their target. `nil` when out of bounds or a
+    /// reserved label type (0b01 / 0b10) is found.
+    private static func skipName(_ p: [UInt8], from start: Int) -> Int? {
+        var index = start
+        while index < p.count {
+            let length = Int(p[index])
+            switch length & 0xC0 {
+            case 0:
+                if length == 0 { return index + 1 }
+                index += 1 + length
+            case 0xC0:
+                return index + 2 <= p.count ? index + 2 : nil
+            default:
+                return nil
+            }
+        }
+        return nil
+    }
+
+    /// Builds a synthetic response with the given RCODE and no records (e.g. SERVFAIL = 2,
+    /// which the tunnel sends when it is overloaded).
+    ///
+    /// Same ID and echoed question as `blockedResponse(mode:)`; flags copy opcode and RD, set
+    /// QR and RA; ANCOUNT, NSCOUNT and ARCOUNT are 0. Only the low 4 bits of `rcode` are used.
+    public func errorResponse(rcode: UInt8) -> [UInt8] {
+        emptyResponse(extraFlags: UInt16(rcode & 0x0F))
+    }
+
+    /// Builds a NOERROR response with the TC bit set and no records, telling the client that the
+    /// answer did not fit in UDP and that it should retry over TCP (RFC 1035 §4.2.1, RFC 7766).
+    public func truncatedResponse() -> [UInt8] {
+        emptyResponse(extraFlags: 0x0200)
+    }
+
+    /// Header (QDCOUNT = 1, other counts 0) plus the echoed question.
+    private func emptyResponse(extraFlags: UInt16) -> [UInt8] {
+        let responseFlags: UInt16 = 0x8000 | (flags & 0x7800) | (flags & 0x0100) | 0x0080 | extraFlags
+        var out = [UInt8]()
+        out.reserveCapacity(12 + questionSection.count)
+        appendBE16(&out, id)
+        appendBE16(&out, responseFlags)
+        appendBE16(&out, 1)  // QDCOUNT
+        appendBE16(&out, 0)  // ANCOUNT
+        appendBE16(&out, 0)  // NSCOUNT
+        appendBE16(&out, 0)  // ARCOUNT
+        out.append(contentsOf: questionSection)
+        return out
     }
 
     /// Builds a synthetic response for a blocked domain.

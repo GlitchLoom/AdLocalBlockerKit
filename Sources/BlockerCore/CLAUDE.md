@@ -13,7 +13,7 @@ Owner: `core-engineer` agent.
 | `Schedule.swift` | Weekly time windows, including windows that cross midnight |
 | `DomainFilter.swift` | Decision: allowlist > custom rules > lists (with per-list exceptions and schedules) |
 | `UDPPacket.swift` | IPv4/IPv6 + UDP packets: parsing, reply, serialization with checksums |
-| `DNSQuery.swift` | First question of a DNS query; block responses (`nullIP` / `nxdomain`) |
+| `DNSQuery.swift` | First question of a DNS query, EDNS UDP size; block, error and truncated (TC) responses |
 | `DNSResponse.swift` | Read-only DNS response parsing (rcode, TC, answers with compressed names); `DNSRecord`, type and rcode names |
 | `Bytes.swift` | Big-endian helpers, Internet checksum, shared IP wrapping/pseudo-header checksum (internal); `IPPacket` protocol sniffing (public) |
 
@@ -28,7 +28,8 @@ Owner: `core-engineer` agent.
   `FilterDecision` (`allow`, `allowlisted`, `block(BlockReason)`); `BlockReason.identifier`
 - `UDPPacket`: `init?(parsing:)`, `reply(with:)`, `serialized()`
 - `IPPacket.ipProtocol(of:) -> UInt8?` (IPv4 protocol / IPv6 next header), `IPPacket.tcp`, `IPPacket.udp`
-- `DNSQuery`: `init?(payload:)`, `name`, `type`, `blockedResponse(mode:)`
+- `DNSQuery`: `init?(payload:)`, `name`, `type`, `ednsUDPPayloadSize: Int?`, `maxUDPResponseSize`,
+  `blockedResponse(mode:)`, `errorResponse(rcode:)`, `truncatedResponse()`
 - `DNSResponse(payload:maximumAnswers:)`: `id`, `responseCode`, `isTruncated`, `answers: [DNSRecord]`;
   `DNSResponse.ipv6String(_:)`; `DNSRecord(name:type:ttl:value:)` (Codable)
 - `BlockResponseMode` (`nullIP`, `nxdomain`), `DNSRecordType` (constants and `name(_:)`), `DNSResponseCode.name(_:)`
@@ -43,6 +44,10 @@ Owner: `core-engineer` agent.
 - Performance: the decision is on the extension's hot path (every DNS query).
   Reference on a Mac: ~1 µs per decision with the AdGuard list (194k domains).
 - Parsers must never crash on malformed input: they return `nil` or skip.
+- `DNSQuery(payload:)` accepts any message with a valid header and first question; the EDNS walk
+  over the remaining sections is lenient (a malformed tail only makes `ednsUDPPayloadSize` nil).
+- Synthetic DNS responses (blocked, error, truncated) echo ID and question, copy opcode and RD,
+  set RA, and never include an OPT record.
 
 ## Tests
 ```bash
