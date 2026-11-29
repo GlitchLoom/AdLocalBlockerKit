@@ -140,7 +140,8 @@ public struct QueryEvent: Codable, Equatable, Sendable {
     public var responseSize: Int?
     /// DNS response code (0 NOERROR, 3 NXDOMAIN, …). For blocks: the synthetic response.
     public var responseCode: UInt16?
-    /// The response had the TC bit set (the client will retry over TCP, outside the tunnel).
+    /// The response written to the client had the TC bit set: the answer did not fit even after
+    /// the extension's own TCP retry upstream, or exceeded the client's UDP size limit.
     public var truncated: Bool?
     /// Answer records (capped), for blocks the synthetic ones.
     public var answers: [DNSRecord]?

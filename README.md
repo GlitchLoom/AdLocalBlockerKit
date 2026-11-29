@@ -18,6 +18,9 @@ its own UI and its own blocklists.
   exceptions) into a compact, memory-mapped format suitable for the extension's memory limit.
 - Custom block/allow rules, per-list schedules (including windows across midnight).
 - Local telemetry: extension memory, counters, query log.
+- Forwarding is bounded and failure-aware: a cap on queries in flight, TCP retry upstream for
+  truncated answers, answers sized to what the client accepts. DNS over TCP from clients is not
+  served yet (it is reset so clients fail fast).
 
 What it does **not** do: inspect HTTPS traffic, attribute queries to apps (not possible on iOS
 without MDM), or block ads served from the same domain as the content.
@@ -42,6 +45,8 @@ without MDM), or block ads served from the same domain as the content.
    import BlockerTunnel
    final class PacketTunnelProvider: BlockerPacketTunnelProvider {}
    ```
+   Optional tuning: override `maxInFlightQueries` (default 128), the cap on DNS queries waiting
+   for the upstream resolver; beyond it clients get an immediate SERVFAIL.
 5. In the app:
    ```swift
    import BlockerKit

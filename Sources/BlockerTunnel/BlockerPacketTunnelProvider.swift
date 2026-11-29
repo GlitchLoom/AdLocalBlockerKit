@@ -50,6 +50,13 @@ open class BlockerPacketTunnelProvider: NEPacketTunnelProvider {
         Bundle.main.object(forInfoDictionaryKey: "AppGroupIdentifier") as? String ?? ""
     }
 
+    /// Maximum number of DNS queries waiting for the upstream resolver at the same time; beyond
+    /// it queries are answered with SERVFAIL at once. Defaults to 128; override to tune it (each
+    /// pending query holds one socket and a few KB of memory).
+    open var maxInFlightQueries: Int {
+        DNSTunnelCore.defaultMaxInFlight
+    }
+
     /// Starts the DNS-only tunnel. Called by the system; subclasses that override it must call
     /// `super`.
     ///
@@ -63,7 +70,7 @@ open class BlockerPacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
 
-        let core = DNSTunnelCore(container: container) { [weak self] packets, protocols in
+        let core = DNSTunnelCore(container: container, maxInFlight: maxInFlightQueries) { [weak self] packets, protocols in
             self?.packetFlow.writePackets(packets, withProtocols: protocols)
         }
         self.core = core
@@ -82,7 +89,8 @@ open class BlockerPacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    /// Stops the tunnel, writing the final status and pending events before completing.
+    /// Stops the tunnel: cancels the upstream queries in flight (nothing is written to
+    /// `packetFlow` afterwards) and writes the final status and pending events before completing.
     open override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         core?.stop()
         core = nil
@@ -121,7 +129,8 @@ open class BlockerPacketTunnelProvider: NEPacketTunnelProvider {
         dns.matchDomains = [""]
         settings.dnsSettings = dns
 
-        settings.mtu = 1500
+        // Forwarded answers larger than this (minus IP/UDP headers) are replaced by a TC answer.
+        settings.mtu = NSNumber(value: DNSTunnelCore.tunnelMTU)
         return settings
     }
 

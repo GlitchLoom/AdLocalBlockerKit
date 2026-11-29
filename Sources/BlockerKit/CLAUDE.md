@@ -27,6 +27,12 @@ The only module an app imports. Owner: `platform-engineer` agent.
 - Re-exported: everything public in BlockerCore (`Schedule`, `BlockResponseMode`, …) and the
   aliases `FilterConfiguration`, `ListConfiguration`, `QueryEvent`, `QueryAction`, `TunnelStatus`,
   `ConfigurationError`, `ListDownloadError`.
+- `TunnelStatus` counters: `totalQueries`, `blocked`, `forwarded`, `upstreamFailures`,
+  `ignoredPackets`, `overloadedQueries` (SERVFAIL because too many queries were pending),
+  `tcpUpstreamRetries` (truncated upstream answers retried over TCP), `truncatedToClient`
+  (answers too large for the client, replaced by a TC answer), `rejectedTCP` (client DNS-over-TCP
+  attempts reset); plus memory, `loadedDomains`, `configRevision`, `lastReloadDuration`, `lastError`.
+  Decoding is lenient: a status written by an older extension reads the new counters as 0.
 - `QueryEvent` details (all optional, nil for events written by older versions; `hasDetails`):
   `ipVersion`, `querySize`, `responseSize`, `responseCode`, `truncated`, `answers: [DNSRecord]`,
   `upstream`, `latency`, `failure`. Use `DNSRecordType.name(_:)` and `DNSResponseCode.name(_:)` for labels.
