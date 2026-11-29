@@ -13,6 +13,7 @@ Owner: `core-engineer` agent.
 | `Schedule.swift` | Weekly time windows, including windows that cross midnight |
 | `DomainFilter.swift` | Decision: allowlist > custom rules > lists (with per-list exceptions and schedules) |
 | `UDPPacket.swift` | IPv4/IPv6 + UDP packets: parsing, reply, serialization with checksums |
+| `TCPSegment.swift` | IPv4/IPv6 + TCP header parsing, **only** to answer with an RST (the tunnel does not implement TCP) |
 | `DNSQuery.swift` | First question of a DNS query, EDNS UDP size; block, error and truncated (TC) responses |
 | `DNSResponse.swift` | Read-only DNS response parsing (rcode, TC, answers with compressed names); `DNSRecord`, type and rcode names |
 | `Bytes.swift` | Big-endian helpers, Internet checksum, shared IP wrapping/pseudo-header checksum (internal); `IPPacket` protocol sniffing (public) |
@@ -28,6 +29,9 @@ Owner: `core-engineer` agent.
   `FilterDecision` (`allow`, `allowlisted`, `block(BlockReason)`); `BlockReason.identifier`
 - `UDPPacket`: `init?(parsing:)`, `reply(with:)`, `serialized()`
 - `IPPacket.ipProtocol(of:) -> UInt8?` (IPv4 protocol / IPv6 next header), `IPPacket.tcp`, `IPPacket.udp`
+- `TCPSegment`: `init?(parsing:)`, `version`, `source`, `destination`, `sourcePort`, `destinationPort`,
+  `sequenceNumber`, `acknowledgmentNumber`, `flags: TCPSegment.Flags` (`fin`, `syn`, `rst`, `psh`, `ack`),
+  `payloadLength`, `resetReply() -> [UInt8]?`
 - `DNSQuery`: `init?(payload:)`, `name`, `type`, `ednsUDPPayloadSize: Int?`, `maxUDPResponseSize`,
   `blockedResponse(mode:)`, `errorResponse(rcode:)`, `truncatedResponse()`
 - `DNSResponse(payload:maximumAnswers:)`: `id`, `responseCode`, `isTruncated`, `answers: [DNSRecord]`;
@@ -46,6 +50,8 @@ Owner: `core-engineer` agent.
 - Parsers must never crash on malformed input: they return `nil` or skip.
 - `DNSQuery(payload:)` accepts any message with a valid header and first question; the EDNS walk
   over the remaining sections is lenient (a malformed tail only makes `ednsUDPPayloadSize` nil).
+- TCP is parsed **only in order to reset it** (`resetReply()`, RFC 9293 §3.10.7.1): no state, no
+  payload handling, no DNS over TCP. A segment with RST is never answered.
 - Synthetic DNS responses (blocked, error, truncated) echo ID and question, copy opcode and RD,
   set RA, and never include an OPT record.
 

@@ -21,6 +21,66 @@ private func queryWithEDNS(size: UInt16, name: String = "example.com") -> [UInt8
     return p
 }
 
+let clientV6: [UInt8] = [0xFD, 0x00, 0xAD, 0x10, 0x0C, 0xA1] + [UInt8](repeating: 0, count: 9) + [1]
+let serverV6: [UInt8] = [0xFD, 0x00, 0xAD, 0x10, 0x0C, 0xA1] + [UInt8](repeating: 0, count: 9) + [2]
+
+/// Builds a raw IP packet carrying a TCP segment. `options` are appended to the 20-byte TCP
+/// header (must be a multiple of 4 bytes). Checksums are left at 0: the parser ignores them.
+private func makeTCPPacket(v6: Bool = false, sourcePort: UInt16 = 50000, destinationPort: UInt16 = 53,
+                           seq: UInt32, ack: UInt32 = 0, flags: UInt8,
+                           options: [UInt8] = [], payload: [UInt8] = [],
+                           ipOptions: [UInt8] = []) -> [UInt8] {
+    var tcp: [UInt8] = []
+    appendBE16(&tcp, sourcePort)
+    appendBE16(&tcp, destinationPort)
+    appendBE32(&tcp, seq)
+    appendBE32(&tcp, ack)
+    tcp.append(UInt8((20 + options.count) / 4) << 4)
+    tcp.append(flags)
+    appendBE16(&tcp, 65535)
+    appendBE16(&tcp, 0)
+    appendBE16(&tcp, 0)
+    tcp += options + payload
+
+    var ip: [UInt8] = []
+    if v6 {
+        ip += [0x60, 0, 0, 0]
+        appendBE16(&ip, UInt16(tcp.count))
+        ip += [6, 64]
+        ip += clientV6 + serverV6
+    } else {
+        let headerLength = 20 + ipOptions.count
+        ip.append(0x40 | UInt8(headerLength / 4))
+        ip.append(0)
+        appendBE16(&ip, UInt16(headerLength + tcp.count))
+        appendBE16(&ip, 0)
+        appendBE16(&ip, 0x4000)
+        ip += [64, 6, 0, 0]
+        ip += clientV4 + serverV4
+        ip += ipOptions
+    }
+    return ip + tcp
+}
+
+/// One's-complement sum check of the TCP checksum over pseudo-header + segment: a correct
+/// segment sums (with its checksum included) to 0xFFFF, i.e. `finish` returns 0.
+private func tcpChecksumIsValid(_ packet: [UInt8]) -> Bool {
+    let v6 = packet[0] >> 4 == 6
+    let headerLength = v6 ? 40 : Int(packet[0] & 0x0F) * 4
+    let segment = Array(packet[headerLength...])
+    var pseudo: [UInt8]
+    if v6 {
+        pseudo = Array(packet[8..<40])
+        appendBE32(&pseudo, UInt32(segment.count))
+        pseudo += [0, 0, 0, 6]
+    } else {
+        pseudo = Array(packet[12..<20])
+        pseudo += [0, 6]
+        appendBE16(&pseudo, UInt16(segment.count))
+    }
+    return InternetChecksum.finish(InternetChecksum.accumulate(segment, into: InternetChecksum.accumulate(pseudo))) == 0
+}
+
 // MARK: - EDNS
 
 @Suite struct EDNSTests {
@@ -151,5 +211,140 @@ private func queryWithEDNS(size: UInt16, name: String = "example.com") -> [UInt8
         #expect(parsed.responseCode == 0)
         #expect(parsed.isTruncated)
         #expect(parsed.answers.isEmpty)
+    }
+}
+
+// MARK: - TCP
+
+@Suite struct TCPSegmentTests {
+    @Test func ipProtocol() {
+        let udp = UDPPacket(version: .v4, source: clientV4, destination: serverV4,
+                            sourcePort: 1, destinationPort: 53, payload: []).serialized()
+        let udp6 = UDPPacket(version: .v6, source: clientV6, destination: serverV6,
+                             sourcePort: 1, destinationPort: 53, payload: []).serialized()
+        #expect(IPPacket.ipProtocol(of: udp) == IPPacket.udp)
+        #expect(IPPacket.ipProtocol(of: udp6) == 17)
+        #expect(IPPacket.ipProtocol(of: makeTCPPacket(seq: 1, flags: 0x02)) == IPPacket.tcp)
+        #expect(IPPacket.ipProtocol(of: makeTCPPacket(v6: true, seq: 1, flags: 0x02)) == 6)
+        #expect(IPPacket.ipProtocol(of: []) == nil)
+        #expect(IPPacket.ipProtocol(of: [0x45, 0, 0]) == nil)
+        #expect(IPPacket.ipProtocol(of: Array(udp6.prefix(39))) == nil)
+        #expect(IPPacket.ipProtocol(of: [0x55] + [UInt8](repeating: 0, count: 40)) == nil)
+    }
+
+    @Test func parsesIPv4() throws {
+        let packet = makeTCPPacket(sourcePort: 50123, seq: 0xDEADBEEF, ack: 0x01020304, flags: 0x18,
+                                   options: [1, 1, 1, 1, 2, 4, 5, 0xB4], payload: [0, 2, 0xAB, 0xCD],
+                                   ipOptions: [1, 1, 1, 0])
+        let s = try #require(TCPSegment(parsing: packet))
+        #expect(s.version == .v4)
+        #expect(s.source == clientV4 && s.destination == serverV4)
+        #expect(s.sourcePort == 50123 && s.destinationPort == 53)
+        #expect(s.sequenceNumber == 0xDEADBEEF)
+        #expect(s.acknowledgmentNumber == 0x01020304)
+        #expect(s.flags == [.psh, .ack])
+        #expect(s.payloadLength == 4)
+    }
+
+    @Test func parsesIPv6() throws {
+        let packet = makeTCPPacket(v6: true, seq: 7, flags: 0x02, options: [2, 4, 5, 0xA0])
+        let s = try #require(TCPSegment(parsing: packet))
+        #expect(s.version == .v6)
+        #expect(s.source == clientV6 && s.destination == serverV6)
+        #expect(s.flags == .syn)
+        #expect(s.sequenceNumber == 7)
+        #expect(s.payloadLength == 0)
+    }
+
+    @Test func ignoresPaddingBeyondIPLength() throws {
+        let packet = makeTCPPacket(seq: 1, flags: 0x02, payload: [9, 9]) + [0, 0, 0, 0]
+        #expect(try #require(TCPSegment(parsing: packet)).payloadLength == 2)
+    }
+
+    @Test func rejectsNonTCPFragmentsAndTruncated() {
+        let udp = UDPPacket(version: .v4, source: clientV4, destination: serverV4, sourcePort: 1,
+                            destinationPort: 53, payload: [UInt8](repeating: 0, count: 20)).serialized()
+        #expect(TCPSegment(parsing: udp) == nil)
+        let udp6 = UDPPacket(version: .v6, source: clientV6, destination: serverV6, sourcePort: 1,
+                             destinationPort: 53, payload: [UInt8](repeating: 0, count: 20)).serialized()
+        #expect(TCPSegment(parsing: udp6) == nil)
+
+        var moreFragments = makeTCPPacket(seq: 1, flags: 0x02)
+        moreFragments[6] |= 0x20
+        #expect(TCPSegment(parsing: moreFragments) == nil)
+        var offset = makeTCPPacket(seq: 1, flags: 0x02)
+        offset[7] = 1
+        #expect(TCPSegment(parsing: offset) == nil)
+
+        let full = makeTCPPacket(seq: 1, flags: 0x02, payload: [1, 2, 3])
+        #expect(TCPSegment(parsing: Array(full.dropLast())) == nil)          // shorter than total length
+        #expect(TCPSegment(parsing: Array(full.prefix(39))) == nil)
+        let full6 = makeTCPPacket(v6: true, seq: 1, flags: 0x02)
+        #expect(TCPSegment(parsing: Array(full6.dropLast())) == nil)
+
+        var badOffset = makeTCPPacket(seq: 1, flags: 0x02)
+        badOffset[32] = 0x40                                                 // data offset 4 words
+        #expect(TCPSegment(parsing: badOffset) == nil)
+        var bigOffset = makeTCPPacket(seq: 1, flags: 0x02)
+        bigOffset[32] = 0xF0                                                 // 60 bytes, beyond packet
+        #expect(TCPSegment(parsing: bigOffset) == nil)
+
+        var extensionHeader = makeTCPPacket(v6: true, seq: 1, flags: 0x02)
+        extensionHeader[6] = 0                                               // hop-by-hop
+        #expect(TCPSegment(parsing: extensionHeader) == nil)
+
+        #expect(TCPSegment(parsing: []) == nil)
+        #expect(TCPSegment(parsing: [UInt8](repeating: 0xFF, count: 80)) == nil)
+    }
+
+    @Test func resetForSYN() throws {
+        let syn = try #require(TCPSegment(parsing: makeTCPPacket(sourcePort: 50001, seq: 1000, flags: 0x02)))
+        let reply = try #require(syn.resetReply())
+        #expect(reply.count == 40)
+        #expect(InternetChecksum.checksum(Array(reply[0..<20])) == 0)
+        #expect(tcpChecksumIsValid(reply))
+
+        let r = try #require(TCPSegment(parsing: reply))
+        #expect(r.source == serverV4 && r.destination == clientV4)
+        #expect(r.sourcePort == 53 && r.destinationPort == 50001)
+        #expect(r.flags == [.rst, .ack])
+        #expect(r.sequenceNumber == 0)
+        #expect(r.acknowledgmentNumber == 1001)
+        #expect(r.payloadLength == 0)
+        #expect(readBE16(reply, 34) == 0)                // window
+    }
+
+    @Test func resetForSegmentWithACK() throws {
+        let packet = makeTCPPacket(v6: true, seq: 5, ack: 0xCAFEBABE, flags: 0x18, payload: [0, 1, 2])
+        let segment = try #require(TCPSegment(parsing: packet))
+        let reply = try #require(segment.resetReply())
+        #expect(reply.count == 60)
+        #expect(tcpChecksumIsValid(reply))
+
+        let r = try #require(TCPSegment(parsing: reply))
+        #expect(r.version == .v6)
+        #expect(r.source == serverV6 && r.destination == clientV6)
+        #expect(r.flags == .rst)
+        #expect(r.sequenceNumber == 0xCAFEBABE)
+        #expect(r.acknowledgmentNumber == 0)
+    }
+
+    @Test func resetAckCountsPayloadAndFINAndWraps() throws {
+        // FIN without ACK, payload 3, sequence near the wrap-around point.
+        let packet = makeTCPPacket(seq: 0xFFFF_FFFE, flags: 0x01, payload: [1, 2, 3])
+        let segment = try #require(TCPSegment(parsing: packet))
+        let reply = try #require(segment.resetReply())
+        #expect(InternetChecksum.checksum(Array(reply[0..<20])) == 0)
+        #expect(tcpChecksumIsValid(reply))
+        let r = try #require(TCPSegment(parsing: reply))
+        #expect(r.flags == [.rst, .ack])
+        #expect(r.acknowledgmentNumber == 2)             // 0xFFFFFFFE + 3 + 1 mod 2^32
+    }
+
+    @Test func noResetForReset() throws {
+        let rst = try #require(TCPSegment(parsing: makeTCPPacket(seq: 1, flags: 0x04)))
+        #expect(rst.resetReply() == nil)
+        let rstAck = try #require(TCPSegment(parsing: makeTCPPacket(seq: 1, ack: 2, flags: 0x14)))
+        #expect(rstAck.resetReply() == nil)
     }
 }
