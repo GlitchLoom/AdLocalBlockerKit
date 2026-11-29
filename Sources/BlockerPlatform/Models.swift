@@ -197,10 +197,8 @@ public struct QueryEvent: Codable, Equatable, Sendable {
 /// runs (and on every reload and stop). Used by the app to show counters and to watch memory use
 /// against the extension's jetsam limit. Nothing leaves the device.
 ///
-/// - Note: Unlike the other models this type uses the synthesized decoder, which ignores property
-///   default values: a missing non-optional key makes decoding fail. New fields must therefore be
-///   optional, or a lenient `init(from:)` must be added. The impact is limited because the file is
-///   rewritten every few seconds and an undecodable file is treated as "no status yet".
+/// Decoding is lenient like the other models: only `startedAt` and `updatedAt` (present since the
+/// first version) are required, every counter defaults to 0 when its key is missing.
 public struct TunnelStatus: Codable, Equatable, Sendable {
     /// When the current tunnel session started.
     public var startedAt: Date
@@ -217,8 +215,19 @@ public struct TunnelStatus: Codable, Equatable, Sendable {
     public var forwarded: Int = 0
     /// Forwarded queries that got no answer (timeout, network error, invalid resolver).
     public var upstreamFailures: Int = 0
-    /// Packets routed into the tunnel that were not UDP DNS queries.
+    /// Packets routed into the tunnel that were not DNS queries (other ports or protocols,
+    /// malformed packets).
     public var ignoredPackets: Int = 0
+    /// Queries answered with SERVFAIL at once because too many were already waiting for the
+    /// upstream resolver. Counted in `totalQueries`, not in `upstreamFailures`.
+    public var overloadedQueries: Int = 0
+    /// Truncated UDP answers from the upstream that were retried over TCP (successfully or not).
+    public var tcpUpstreamRetries: Int = 0
+    /// Forwarded answers replaced by an empty truncated (TC) answer because they exceeded the
+    /// client's UDP size limit or the tunnel MTU.
+    public var truncatedToClient: Int = 0
+    /// TCP segments to the DNS port answered with a reset (the tunnel does not implement TCP).
+    public var rejectedTCP: Int = 0
     /// Total domains loaded across custom rules and enabled lists.
     public var loadedDomains: Int = 0
     /// `FilterConfiguration.revision` currently loaded by the extension.
@@ -231,5 +240,28 @@ public struct TunnelStatus: Codable, Equatable, Sendable {
     public init(startedAt: Date) {
         self.startedAt = startedAt
         self.updatedAt = startedAt
+    }
+
+    // The synthesized decoder would ignore the property defaults and fail on any missing key, so
+    // a status written by an older extension would become unreadable after an update.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        startedAt = try c.decode(Date.self, forKey: .startedAt)
+        updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+        memoryFootprintBytes = try c.decodeIfPresent(UInt64.self, forKey: .memoryFootprintBytes) ?? 0
+        peakMemoryFootprintBytes = try c.decodeIfPresent(UInt64.self, forKey: .peakMemoryFootprintBytes) ?? 0
+        totalQueries = try c.decodeIfPresent(Int.self, forKey: .totalQueries) ?? 0
+        blocked = try c.decodeIfPresent(Int.self, forKey: .blocked) ?? 0
+        forwarded = try c.decodeIfPresent(Int.self, forKey: .forwarded) ?? 0
+        upstreamFailures = try c.decodeIfPresent(Int.self, forKey: .upstreamFailures) ?? 0
+        ignoredPackets = try c.decodeIfPresent(Int.self, forKey: .ignoredPackets) ?? 0
+        overloadedQueries = try c.decodeIfPresent(Int.self, forKey: .overloadedQueries) ?? 0
+        tcpUpstreamRetries = try c.decodeIfPresent(Int.self, forKey: .tcpUpstreamRetries) ?? 0
+        truncatedToClient = try c.decodeIfPresent(Int.self, forKey: .truncatedToClient) ?? 0
+        rejectedTCP = try c.decodeIfPresent(Int.self, forKey: .rejectedTCP) ?? 0
+        loadedDomains = try c.decodeIfPresent(Int.self, forKey: .loadedDomains) ?? 0
+        configRevision = try c.decodeIfPresent(Int.self, forKey: .configRevision) ?? 0
+        lastReloadDuration = try c.decodeIfPresent(TimeInterval.self, forKey: .lastReloadDuration) ?? 0
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
     }
 }
