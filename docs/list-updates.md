@@ -74,7 +74,7 @@ A new list **does not replace** the one in use until it passes these checks:
 - Background updates via `BGAppRefreshTask`: iOS decides when to run them, so "every 24 hours"
   is a maximum, not a guarantee. The app also updates on launch if the check is due.
 - Downloads happen in the **app**, not in the network extension (limited memory).
-- To be implemented in BlockerPlatform (0.2), with tests simulating `200`, `304`, `429`
+- To be implemented in BlockerStorage (`ListDownloader`, 0.2), with tests simulating `200`, `304`, `429`
   responses and errors.
 
 ## References
