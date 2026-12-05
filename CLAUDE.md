@@ -2,27 +2,45 @@
 
 On-device DNS filtering SDK for iOS: VPN profile control, a local "DNS-only" Packet Tunnel,
 rules, blocklist compilation, storage shared with the extension, telemetry. No backend, no
-accounts, no analytics. Consumed by the **ADLocalBlocker** app (sibling local repository
-`../ADLocalBlocker`), and designed to be reusable by other apps.
+accounts, no analytics. Consumed by the **ADLocalBlocker** app (local repository
+`~/Projects/ADBlocker/ADLocalBlocker`), and designed to be reusable by other apps.
 
 Reference: [README.md](README.md) (integration guide), [docs/list-updates.md](docs/list-updates.md).
 
 ## Layers
 ```
 App (other repo)  ──uses──▶  BlockerKit     public API: BlockerClient, BlockerOptions, TunnelState
-App's extension   ──uses──▶  BlockerTunnel  BlockerPacketTunnelProvider (subclass and done)
                                    │
-                             BlockerPlatform  App Group storage, configuration editing, events,
-                                   │          DNSTunnelCore, upstream DNS, list compilation/download
+App's extension   ──uses──▶  BlockerTunnel  BlockerPacketTunnelProvider (subclass and done)
+                                   │        │
+                                   │  BlockerPlatform  tunnel logic: DNSTunnelCore, DNSRequestProcessor,
+                                   │        │          memory footprint
+                                   │        ├──▶ BlockerResolver  upstream DNS forwarding: pooled DatagramTransports
+                                   │        │                     (NWConnection), id rewriting + answer validation, TCP retry
+                             BlockerStorage   App Group files and models: configuration (+ editing), status,
+                                   │          event log, list compilation/download
                              BlockerCore      pure Swift: rules, compact lists, schedules, DNS protocol
 ```
 
 | Target | Depends on | May import | Owner |
 |---|---|---|---|
 | BlockerCore | – | Foundation only | `core-engineer` |
-| BlockerPlatform | BlockerCore | Foundation, Network, Darwin (no UI, no NetworkExtension) | `platform-engineer` |
-| BlockerKit | BlockerCore, BlockerPlatform | + NetworkExtension, Combine (no UI) | `platform-engineer` |
-| BlockerTunnel | BlockerPlatform | + NetworkExtension (no UI) | `platform-engineer` |
+| BlockerResolver | BlockerCore | Foundation, Network, Darwin, os (no UI, no NetworkExtension) | `platform-engineer` |
+| BlockerStorage | BlockerCore | Foundation only (no UI, no Network, no NetworkExtension) | `platform-engineer` |
+| BlockerPlatform | BlockerCore, BlockerStorage, BlockerResolver | Foundation, Network, Darwin, os (signposts and logging only; no UI, no NetworkExtension) | `platform-engineer` |
+| BlockerKit | BlockerCore, BlockerStorage (not BlockerPlatform: the app never links the tunnel core) | + NetworkExtension, Combine (no UI) | `platform-engineer` |
+| BlockerTunnel | BlockerPlatform, BlockerStorage | + NetworkExtension (no UI) | `platform-engineer` |
+| BlockerTestSupport (test-only, not a product; `Tests/BlockerTestSupport`) | BlockerCore, BlockerResolver | Foundation, Network (no Testing) | `platform-engineer` |
+| BlockerResolverTests (test-only) | BlockerResolver, BlockerTestSupport | + Testing | `platform-engineer` |
+| BlockerStorageTests (test-only) | BlockerStorage, BlockerCore | + Testing | `platform-engineer` |
+| BlockerBenchmarkTests (test-only) | BlockerPlatform, BlockerStorage, BlockerResolver, BlockerCore, BlockerTestSupport | + Testing, Darwin | `platform-engineer` |
+
+`BlockerTestSupport` holds the packet builders, the `FakeDNSServer` (loss, delay, wrong ids or
+questions, duplicates, silence) and the in-memory `FakeDatagramTransport`, shared by the test targets.
+Dependency chains: BlockerKit → BlockerStorage → BlockerCore (app side);
+BlockerTunnel → BlockerPlatform → {BlockerStorage, BlockerResolver} → BlockerCore (extension side).
+Cross-module internals (e.g. `TunnelStatus.recordPreviousSession`, event log size constants) use
+Swift `package` access, never `public`, so the apps' public surface stays unchanged.
 
 **Rules (non-negotiable):**
 1. No UI code (SwiftUI/UIKit) anywhere in the SDK. UI belongs to the app.
@@ -36,8 +54,8 @@ App's extension   ──uses──▶  BlockerTunnel  BlockerPacketTunnelProvide
 
 ## Working with agents
 - The main session acts as the architect: it splits work, delegates, verifies integration.
-- `core-engineer` edits only BlockerCore; `platform-engineer` edits BlockerPlatform, BlockerKit,
-  BlockerTunnel and `Package.swift`. Changes needed elsewhere go in the final report.
+- `core-engineer` edits only BlockerCore; `platform-engineer` edits BlockerResolver, BlockerStorage,
+  BlockerPlatform, BlockerKit, BlockerTunnel, the test-support targets and `Package.swift`. Changes needed elsewhere go in the final report.
 - **Definition of done**: `swift test` green, no new warnings, target `CLAUDE.md` updated when the
   API or an invariant changes.
 
@@ -46,7 +64,12 @@ App's extension   ──uses──▶  BlockerTunnel  BlockerPacketTunnelProvide
 swift build            # builds everything, NetworkExtension included (macOS SDK)
 swift test             # all tests
 NETWORK_TESTS=1 swift test   # includes a real DNS forwarding test against 1.1.1.1
+BENCHMARKS=1 swift test --filter BlockerBenchmarkTests                  # benchmarks, local fake upstream
+BENCHMARKS=1 NETWORK_TESTS=1 swift test --filter BlockerBenchmarkTests  # + real upstream (BENCHMARK_UPSTREAM, default 1.1.1.1)
+BENCHMARKS=1 swift test -c release --filter BlockerBenchmarkTests       # release-build numbers
 ```
+Benchmarks print one `BENCH …` line per scenario (the numbers in `docs/tunnel-performance.md`)
+and are skipped without `BENCHMARKS=1`.
 The real tunnel can only be verified on an iPhone, through the app repository.
 
 ## Conventions
@@ -55,4 +78,5 @@ The real tunnel can only be verified on an iPhone, through the app repository.
 - Tests with Swift Testing (`import Testing`, `@Test`, `#expect`).
 - App Group files must stay **backward compatible** (`decodeIfPresent` with defaults), with tests
   that read the old format.
-- Privacy: networking only to the user-chosen upstream DNS and to list sources requested by the app.
+- Privacy: networking only to the upstream DNS servers the app configured (primary and optional
+  fallbacks; the SDK never adds one) and to list sources requested by the app.
