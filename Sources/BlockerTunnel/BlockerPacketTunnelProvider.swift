@@ -1,6 +1,7 @@
 import Foundation
 import NetworkExtension
 import BlockerPlatform
+import BlockerStorage
 
 /// Base class for the app's Packet Tunnel extension. The app subclasses it and does nothing else:
 ///
@@ -51,8 +52,11 @@ open class BlockerPacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     /// Maximum number of DNS queries waiting for the upstream resolver at the same time; beyond
-    /// it queries are answered with SERVFAIL at once. Defaults to 128; override to tune it (each
-    /// pending query holds one socket and a few KB of memory).
+    /// it queries are answered with SERVFAIL at once. Defaults to 512
+    /// (`DNSTunnelCore.defaultMaxInFlight`); override to tune it. A pending query holds no socket
+    /// (the upstream resolver shares a small pool of UDP sockets), only about 1 KB of memory, so
+    /// the default costs at most ~0.5 MB. Client retransmissions of a pending query are coalesced
+    /// and do not count against the cap.
     open var maxInFlightQueries: Int {
         DNSTunnelCore.defaultMaxInFlight
     }

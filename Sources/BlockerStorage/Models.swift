@@ -30,22 +30,74 @@ public struct FilterConfiguration: Codable, Equatable, Sendable {
     public var allowed: [String]
     /// How blocked queries are answered (null IP or NXDOMAIN).
     public var responseMode: BlockResponseMode
-    /// Resolver that allowed queries are forwarded to over UDP/53 (an IP address or host name).
-    public var upstreamDNS: String
+    /// Resolvers allowed queries are forwarded to over UDP/53 (IP addresses or host names), in
+    /// order: the primary first, then the fallbacks the tunnel may switch to when the active one
+    /// stops answering (fix 3). Only these are ever contacted; the SDK adds no fallback of its own,
+    /// so with one entry nothing is sent anywhere else. Never empty when decoded or edited through
+    /// `setUpstreams(_:)`. Absent in older files: `[upstreamDNS]`.
+    public var upstreams: [String]
+    /// The primary resolver, `upstreams.first` (empty string if the list is empty). Kept for
+    /// source compatibility and still written to `config.json`, so an older extension that only
+    /// knows this key keeps forwarding to the primary. Setting it replaces the whole list with
+    /// this single resolver, like `setUpstreamDNS(_:)`.
+    public var upstreamDNS: String {
+        get { upstreams.first ?? "" }
+        set { upstreams = [newValue] }
+    }
     /// Also logs allowed queries, not only blocked ones: useful to discover which domains an app
     /// contacts. Blocked queries and forwarding failures are always logged.
     public var logAllQueries: Bool
+    /// What the client gets when the upstream resolver does not answer in time (or the forward
+    /// fails): nothing (`.silence`, the default) or a SERVFAIL. Absent in older files: `.silence`.
+    public var deadlineResponse: DeadlineResponse
+    /// CNAME uncloaking (`docs/tunnel-performance.md`, M1): when the upstream answer of a
+    /// forwarded query has a CNAME chain, every target is checked with the filter; if one is
+    /// blocked, the client gets the block answer instead (the queried name's allowlist rule still
+    /// wins). Uses data already received and sends nothing new. Absent in older files: `true`.
+    public var cnameUncloaking: Bool
+    /// Answers Firefox's DoH canary domain with NXDOMAIN (`BuiltInDomainSet.firefoxCanary`, M3), so
+    /// Firefox keeps using the system resolver. Absent in older files: `true`.
+    public var blockFirefoxCanary: Bool
+    /// Blocks the host names of well-known public DNS-over-HTTPS resolvers
+    /// (`BuiltInDomainSet.dohResolvers`, M4), forcing apps back to the system resolver. **Can break
+    /// apps that require their own DNS**: an explicit choice. Absent in older files: `false`.
+    public var blockKnownDoHResolvers: Bool
+    /// Blocks iCloud Private Relay (`BuiltInDomainSet.privateRelay`, M5), so Safari's DNS goes
+    /// through the filter. **Removes a privacy protection from the user**: only on the user's
+    /// explicit choice, never by default. Absent in older files: `false`.
+    public var blockPrivateRelay: Bool
 
+    /// - Parameters:
+    ///   - upstreamDNS: The primary resolver, used when `upstreams` is nil or empty.
+    ///   - upstreams: The resolvers in order (primary first); wins over `upstreamDNS`.
     public init(revision: Int = 0, lists: [ListConfiguration] = [], customBlocked: [String] = [],
                 allowed: [String] = [], responseMode: BlockResponseMode = .nullIP, upstreamDNS: String = "1.1.1.1",
-                logAllQueries: Bool = true) {
+                upstreams: [String]? = nil, logAllQueries: Bool = true, deadlineResponse: DeadlineResponse = .silence,
+                cnameUncloaking: Bool = true, blockFirefoxCanary: Bool = true, blockKnownDoHResolvers: Bool = false,
+                blockPrivateRelay: Bool = false) {
         self.revision = revision
         self.lists = lists
         self.customBlocked = customBlocked
         self.allowed = allowed
         self.responseMode = responseMode
-        self.upstreamDNS = upstreamDNS
+        if let upstreams, !upstreams.isEmpty {
+            self.upstreams = upstreams
+        } else {
+            self.upstreams = [upstreamDNS]
+        }
         self.logAllQueries = logAllQueries
+        self.deadlineResponse = deadlineResponse
+        self.cnameUncloaking = cnameUncloaking
+        self.blockFirefoxCanary = blockFirefoxCanary
+        self.blockKnownDoHResolvers = blockKnownDoHResolvers
+        self.blockPrivateRelay = blockPrivateRelay
+    }
+
+    // Never rename these keys: they are the file format. `upstreamDNS` is written as the primary
+    // so older extensions keep working; `upstreams` was added with fix 3.
+    private enum CodingKeys: String, CodingKey {
+        case revision, lists, customBlocked, allowed, responseMode, upstreamDNS, upstreams, logAllQueries,
+             deadlineResponse, cnameUncloaking, blockFirefoxCanary, blockKnownDoHResolvers, blockPrivateRelay
     }
 
     // Lenient decoding: configurations saved by earlier versions stay readable. The defaults match
@@ -57,8 +109,70 @@ public struct FilterConfiguration: Codable, Equatable, Sendable {
         customBlocked = try c.decodeIfPresent([String].self, forKey: .customBlocked) ?? []
         allowed = try c.decodeIfPresent([String].self, forKey: .allowed) ?? []
         responseMode = try c.decodeIfPresent(BlockResponseMode.self, forKey: .responseMode) ?? .nullIP
-        upstreamDNS = try c.decodeIfPresent(String.self, forKey: .upstreamDNS) ?? "1.1.1.1"
+        let primary = try c.decodeIfPresent(String.self, forKey: .upstreamDNS) ?? "1.1.1.1"
+        // `upstreams` wins when present; blank entries and duplicates are dropped, and an empty
+        // result falls back to the single `upstreamDNS` of older files.
+        let list = Self.cleanedUpstreams((try? c.decodeIfPresent([String].self, forKey: .upstreams)) ?? [])
+        upstreams = list.isEmpty ? [primary] : list
         logAllQueries = try c.decodeIfPresent(Bool.self, forKey: .logAllQueries) ?? true
+        deadlineResponse = try c.decodeIfPresent(DeadlineResponse.self, forKey: .deadlineResponse) ?? .silence
+        // Coverage options (M1, M3–M5). A wrong type reads as the default instead of making the
+        // whole configuration unreadable.
+        cnameUncloaking = (try? c.decodeIfPresent(Bool.self, forKey: .cnameUncloaking)) ?? true
+        blockFirefoxCanary = (try? c.decodeIfPresent(Bool.self, forKey: .blockFirefoxCanary)) ?? true
+        blockKnownDoHResolvers = (try? c.decodeIfPresent(Bool.self, forKey: .blockKnownDoHResolvers)) ?? false
+        blockPrivateRelay = (try? c.decodeIfPresent(Bool.self, forKey: .blockPrivateRelay)) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(revision, forKey: .revision)
+        try c.encode(lists, forKey: .lists)
+        try c.encode(customBlocked, forKey: .customBlocked)
+        try c.encode(allowed, forKey: .allowed)
+        try c.encode(responseMode, forKey: .responseMode)
+        try c.encode(upstreamDNS, forKey: .upstreamDNS)
+        try c.encode(upstreams, forKey: .upstreams)
+        try c.encode(logAllQueries, forKey: .logAllQueries)
+        try c.encode(deadlineResponse, forKey: .deadlineResponse)
+        try c.encode(cnameUncloaking, forKey: .cnameUncloaking)
+        try c.encode(blockFirefoxCanary, forKey: .blockFirefoxCanary)
+        try c.encode(blockKnownDoHResolvers, forKey: .blockKnownDoHResolvers)
+        try c.encode(blockPrivateRelay, forKey: .blockPrivateRelay)
+    }
+
+    /// Trims every entry, drops blank ones and duplicates (host names compared
+    /// case-insensitively), keeping the first occurrence and the order.
+    static func cleanedUpstreams(_ hosts: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for host in hosts {
+            let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted else { continue }
+            result.append(trimmed)
+        }
+        return result
+    }
+}
+
+/// What the tunnel writes to the client when a forwarded query fails: the upstream gave no valid
+/// answer before the deadline (4 s, retransmissions included) or the forward failed (network
+/// error, invalid resolver). Queries cancelled because the tunnel stops never get an answer.
+///
+/// An app or user choice, stored in `FilterConfiguration.deadlineResponse`. Default `.silence`
+/// until measured on a device: a SERVFAIL can be cached by the system resolver as a negative
+/// answer and turn a transient loss into a failed resource (`docs/tunnel-performance.md`, fix 3).
+public enum DeadlineResponse: String, Codable, CaseIterable, Sendable {
+    /// Write nothing: the client's resolver times out and retries (behavior before fix 3).
+    case silence
+    /// Write a SERVFAIL, once per query (copies coalesced into it included): apps fail fast.
+    case servfail
+
+    /// Lenient: a value written by a newer version that this one does not know reads as
+    /// `.silence`, so the whole configuration stays readable.
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = DeadlineResponse(rawValue: raw) ?? .silence
     }
 }
 
@@ -123,7 +237,8 @@ public enum QueryAction: String, Codable, Sendable {
 public struct QueryEvent: Codable, Equatable, Sendable {
     /// When the query arrived in the tunnel.
     public var date: Date
-    /// Queried name, normalized. Empty only for malformed queries, which are not logged.
+    /// Queried name, normalized. Empty only for queries the tunnel could not parse
+    /// (`unparsed == true`), which are forwarded unchanged and logged without a name.
     public var domain: String
     public var action: QueryAction
     /// For blocks: `custom` or the id of the list responsible. `nil` for forwarded queries.
@@ -150,11 +265,20 @@ public struct QueryEvent: Codable, Equatable, Sendable {
     public var latency: TimeInterval?
     /// Why forwarding failed (timeout, network error); nil on success.
     public var failure: String?
+    /// The query could not be parsed and was forwarded unchanged: `domain` is empty and
+    /// `queryType` is 0. Stored as nil rather than false, like `truncated`.
+    public var unparsed: Bool?
+    /// CNAME uncloaking: the target of the upstream answer's CNAME chain that was blocked. The
+    /// event then has `action == .blocked`, `reason` = that target's reason (`custom` or a list or
+    /// built-in set id) and `domain` = the queried name; the details describe the block answer the
+    /// client received, `upstream` and `latency` the round trip. nil otherwise and in older events.
+    public var cnameTarget: String?
 
     public init(date: Date, domain: String, action: QueryAction, reason: String? = nil, queryType: UInt16,
                 ipVersion: Int? = nil, querySize: Int? = nil, responseSize: Int? = nil,
                 responseCode: UInt16? = nil, truncated: Bool? = nil, answers: [DNSRecord]? = nil,
-                upstream: String? = nil, latency: TimeInterval? = nil, failure: String? = nil) {
+                upstream: String? = nil, latency: TimeInterval? = nil, failure: String? = nil,
+                unparsed: Bool? = nil, cnameTarget: String? = nil) {
         self.date = date
         self.domain = domain
         self.action = action
@@ -169,6 +293,8 @@ public struct QueryEvent: Codable, Equatable, Sendable {
         self.upstream = upstream
         self.latency = latency
         self.failure = failure
+        self.unparsed = unparsed
+        self.cnameTarget = cnameTarget
     }
 
     public init(from decoder: Decoder) throws {
@@ -188,6 +314,8 @@ public struct QueryEvent: Codable, Equatable, Sendable {
         upstream = try c.decodeIfPresent(String.self, forKey: .upstream)
         latency = try c.decodeIfPresent(TimeInterval.self, forKey: .latency)
         failure = try c.decodeIfPresent(String.self, forKey: .failure)
+        unparsed = try c.decodeIfPresent(Bool.self, forKey: .unparsed)
+        cnameTarget = try c.decodeIfPresent(String.self, forKey: .cnameTarget)
     }
 
     /// True when the event carries request/response details (written by this version or later).
@@ -205,15 +333,45 @@ public struct TunnelStatus: Codable, Equatable, Sendable {
     public var startedAt: Date
     /// When this status was last written. A stale value means the extension is not running.
     public var updatedAt: Date
+    /// When the session was stopped cleanly (`DNSTunnelCore.stop()`); nil while it runs, and
+    /// forever when the extension was killed (crash, jetsam) before stopping.
+    public var stoppedAt: Date?
+    /// Start of the previous tunnel session, read from the status it left behind. nil when there
+    /// was none. Together with `previousSessionEndedAt` and `startedAt` it shows when filtering
+    /// was off.
+    public var previousSessionStartedAt: Date?
+    /// End of the previous session: its `stoppedAt`, or its last `updatedAt` when it never
+    /// stopped cleanly (so the real end lies between that time and the next status interval).
+    public var previousSessionEndedAt: Date?
+    /// Whether the previous session ended through `stop()`. False means it was killed (crash,
+    /// jetsam, forced termination). nil when there was no previous session.
+    public var previousSessionEndedCleanly: Bool?
     /// Current `phys_footprint` of the extension process, in bytes.
     public var memoryFootprintBytes: UInt64 = 0
     /// Highest footprint observed in this session, in bytes.
     public var peakMemoryFootprintBytes: UInt64 = 0
-    /// DNS queries received (blocked + forwarded, including failed forwards).
+    /// DNS queries received (blocked + forwarded, including failed forwards and coalesced
+    /// client retransmissions).
     public var totalQueries: Int = 0
+    /// Queries answered with a block answer: blocked by name, plus those blocked through their
+    /// CNAME chain (`blockedViaCNAME`).
     public var blocked: Int = 0
-    /// Queries forwarded and answered by the upstream resolver.
+    /// Queries forwarded and answered by the upstream resolver, with the upstream answer passed on
+    /// to the client. Queries blocked through their CNAME chain are not counted here (they are in
+    /// `blocked`), so each query has one outcome.
     public var forwarded: Int = 0
+    /// Forwarded queries whose upstream answer had a blocked CNAME target (CNAME uncloaking, M1):
+    /// the client got the block answer. Also counted in `blocked`, not in `forwarded`. Absent in
+    /// older statuses: 0.
+    public var blockedViaCNAME: Int = 0
+    /// Queries whose DNS payload could not be parsed, forwarded unchanged (fail-open). Also
+    /// counted in `totalQueries` and, once answered, in `forwarded`.
+    public var unparsedQueries: Int = 0
+    /// Queries received again from the same client (same address and port, DNS id and question)
+    /// while the first copy was still waiting for the upstream. Such copies are coalesced: not
+    /// forwarded again, answered once with the pending query's reply. Counted in `totalQueries`,
+    /// not in `forwarded`.
+    public var clientRetransmissions: Int = 0
     /// Forwarded queries that got no answer (timeout, network error, invalid resolver).
     public var upstreamFailures: Int = 0
     /// Packets routed into the tunnel that were not DNS queries (other ports or protocols,
@@ -229,7 +387,24 @@ public struct TunnelStatus: Codable, Equatable, Sendable {
     public var truncatedToClient: Int = 0
     /// TCP segments to the DNS port answered with a reset (the tunnel does not implement TCP).
     public var rejectedTCP: Int = 0
-    /// Total domains loaded across custom rules and enabled lists.
+    /// Datagrams from the upstream resolver that were dropped because they matched no pending
+    /// query: unknown or stale id, other question, duplicate, late (after a timeout), or not a
+    /// response. A steady growth points at a misbehaving resolver or forged answers.
+    public var upstreamMismatchedAnswers: Int = 0
+    /// Forwarded queries sent again to the upstream at least once because no answer came within
+    /// the retransmission timeout (fix 3). A query retransmitted twice counts once. Absent in
+    /// statuses written before fix 3: 0.
+    public var upstreamRetransmissions: Int = 0
+    /// The upstream new queries are forwarded to: the primary of `FilterConfiguration.upstreams`,
+    /// or the fallback the tunnel switched to after the active one stopped answering (fix 3).
+    /// nil before the first configuration load, and in statuses written before fix 3.
+    public var activeUpstream: String?
+    /// Times the tunnel left an upstream for the next configured one because it stopped answering
+    /// (returning to the primary after a successful probe is not counted). Always 0 with a single
+    /// configured upstream. Absent in statuses written before fix 3: 0.
+    public var upstreamFailovers: Int = 0
+    /// Total domains loaded across custom rules and enabled lists. The built-in coverage sets
+    /// (`BuiltInDomainSet`) are not counted: they are not lists the user installed.
     public var loadedDomains: Int = 0
     /// `FilterConfiguration.revision` currently loaded by the extension.
     public var configRevision: Int = 0
@@ -243,23 +418,43 @@ public struct TunnelStatus: Codable, Equatable, Sendable {
         self.updatedAt = startedAt
     }
 
+    /// Copies the boundaries of the session that wrote `previous` (the `status.json` found at
+    /// start) into the previous-session fields. Leaves them nil when there was no previous status.
+    package mutating func recordPreviousSession(_ previous: TunnelStatus?) {
+        guard let previous else { return }
+        previousSessionStartedAt = previous.startedAt
+        previousSessionEndedAt = previous.stoppedAt ?? previous.updatedAt
+        previousSessionEndedCleanly = previous.stoppedAt != nil
+    }
+
     // The synthesized decoder would ignore the property defaults and fail on any missing key, so
     // a status written by an older extension would become unreadable after an update.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         startedAt = try c.decode(Date.self, forKey: .startedAt)
         updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+        stoppedAt = try c.decodeIfPresent(Date.self, forKey: .stoppedAt)
+        previousSessionStartedAt = try c.decodeIfPresent(Date.self, forKey: .previousSessionStartedAt)
+        previousSessionEndedAt = try c.decodeIfPresent(Date.self, forKey: .previousSessionEndedAt)
+        previousSessionEndedCleanly = try c.decodeIfPresent(Bool.self, forKey: .previousSessionEndedCleanly)
         memoryFootprintBytes = try c.decodeIfPresent(UInt64.self, forKey: .memoryFootprintBytes) ?? 0
         peakMemoryFootprintBytes = try c.decodeIfPresent(UInt64.self, forKey: .peakMemoryFootprintBytes) ?? 0
         totalQueries = try c.decodeIfPresent(Int.self, forKey: .totalQueries) ?? 0
         blocked = try c.decodeIfPresent(Int.self, forKey: .blocked) ?? 0
         forwarded = try c.decodeIfPresent(Int.self, forKey: .forwarded) ?? 0
+        blockedViaCNAME = try c.decodeIfPresent(Int.self, forKey: .blockedViaCNAME) ?? 0
+        unparsedQueries = try c.decodeIfPresent(Int.self, forKey: .unparsedQueries) ?? 0
+        clientRetransmissions = try c.decodeIfPresent(Int.self, forKey: .clientRetransmissions) ?? 0
         upstreamFailures = try c.decodeIfPresent(Int.self, forKey: .upstreamFailures) ?? 0
         ignoredPackets = try c.decodeIfPresent(Int.self, forKey: .ignoredPackets) ?? 0
         overloadedQueries = try c.decodeIfPresent(Int.self, forKey: .overloadedQueries) ?? 0
         tcpUpstreamRetries = try c.decodeIfPresent(Int.self, forKey: .tcpUpstreamRetries) ?? 0
         truncatedToClient = try c.decodeIfPresent(Int.self, forKey: .truncatedToClient) ?? 0
         rejectedTCP = try c.decodeIfPresent(Int.self, forKey: .rejectedTCP) ?? 0
+        upstreamMismatchedAnswers = try c.decodeIfPresent(Int.self, forKey: .upstreamMismatchedAnswers) ?? 0
+        upstreamRetransmissions = try c.decodeIfPresent(Int.self, forKey: .upstreamRetransmissions) ?? 0
+        activeUpstream = try c.decodeIfPresent(String.self, forKey: .activeUpstream)
+        upstreamFailovers = try c.decodeIfPresent(Int.self, forKey: .upstreamFailovers) ?? 0
         loadedDomains = try c.decodeIfPresent(Int.self, forKey: .loadedDomains) ?? 0
         configRevision = try c.decodeIfPresent(Int.self, forKey: .configRevision) ?? 0
         lastReloadDuration = try c.decodeIfPresent(TimeInterval.self, forKey: .lastReloadDuration) ?? 0

@@ -39,6 +39,15 @@ public struct DNSRequestProcessor: Sendable {
     public let filter: DomainFilter
     public let mode: BlockResponseMode
 
+    /// The answer mode for a block with `reason`: names blocked by a built-in coverage set
+    /// (`BuiltInDomainSet`, ids with the `"builtin."` prefix) always get NXDOMAIN, whatever the
+    /// configured mode, because that is the signal Firefox's canary check and Apple's Private
+    /// Relay network check expect; every other block uses `configured`.
+    public static func mode(for reason: BlockReason, configured: BlockResponseMode) -> BlockResponseMode {
+        if case .list(let id) = reason, BuiltInDomainSet.isBuiltIn(id: id) { return .nxdomain }
+        return configured
+    }
+
     public init(filter: DomainFilter, mode: BlockResponseMode) {
         self.filter = filter
         self.mode = mode
@@ -69,7 +78,7 @@ public struct DNSRequestProcessor: Sendable {
         }
         let decision = filter.decide(query.name, at: now)
         if case .block(let reason) = decision {
-            return .blocked(reply: packet.reply(with: query.blockedResponse(mode: mode)),
+            return .blocked(reply: packet.reply(with: query.blockedResponse(mode: Self.mode(for: reason, configured: mode))),
                             domain: query.name, reason: reason, queryType: query.type)
         }
         return .forward(payload: packet.payload, request: packet, query: query,

@@ -8,7 +8,8 @@ import BlockerCore
 /// lists/<id>.dset        compiled lists (written by the app, memory-mapped by the extension)
 /// lists/<id>.allow.dset  the list's `@@` exceptions, only if it has any
 /// status.json            TunnelStatus telemetry (written by the extension)
-/// events.jsonl           QueryEvent log, one JSON object per line (written by the extension)
+/// events.jsonl           QueryEvent log, one JSON object per line (written by the extension,
+///                        trimmed above 1 MB to the newest ~512 KB)
 /// ```
 ///
 /// This layout is a contract between two processes that may run different SDK versions for a
@@ -21,8 +22,11 @@ import BlockerCore
 /// half-written configuration or status.
 ///
 /// All methods are synchronous file I/O. The class holds no mutable state, hence
-/// `@unchecked Sendable`; callers serialize access to a given file themselves (the extension
-/// does everything on `DNSTunnelCore`'s queue, the app on the main actor).
+/// `@unchecked Sendable`; writers of a given file serialize themselves: the extension writes
+/// `status.json` and `events.jsonl` only from `DNSTunnelCore`'s I/O queue (and reads
+/// configuration and lists on its DNS queue); the app writes from the main actor and reads
+/// status and events off the main actor. Readers in the other process are safe because
+/// whole-file writes are atomic and event lines are only appended.
 public final class SharedContainer: @unchecked Sendable {
     /// Root of the container. Exposed so tests can point the container at a temporary directory.
     public let baseURL: URL
@@ -94,6 +98,8 @@ public final class SharedContainer: @unchecked Sendable {
     ///
     /// - Throws: File-system errors while writing.
     public func installList(id: String, domains: CompactDomainSet, exceptions: CompactDomainSet = .empty) throws {
+        // Ids starting with "builtin." belong to the SDK's coverage sets (`ReservedListIDError`).
+        try FilterConfiguration.validateListID(id)
         // An exceptions file is written only when needed; a stale one is deleted so a reinstalled
         // list never keeps the exceptions of its previous version.
         if exceptions.count > 0 {
@@ -110,7 +116,12 @@ public final class SharedContainer: @unchecked Sendable {
         try? FileManager.default.removeItem(at: listExceptionsURL(id: id))
     }
 
-    /// Builds the filter for a configuration: custom rules plus every enabled list.
+    /// Builds the filter for a configuration: custom rules plus the enabled built-in coverage sets
+    /// (`BuiltInDomainSet`, see `FilterConfiguration.enabledBuiltInSets`) plus every enabled list.
+    ///
+    /// The built-in sets come before the app's lists, so a name in both is reported with the
+    /// built-in id; allowlist and custom rules still win over them (`DomainFilter` checks those
+    /// first). The sets are tiny and built in memory once per process.
     ///
     /// List files are memory-mapped through `CompactDomainSet(contentsOf:)`, so loading even large
     /// lists costs little resident memory in the extension.
@@ -120,7 +131,7 @@ public final class SharedContainer: @unchecked Sendable {
     ///   the protection keeps working.
     public func makeFilter(for configuration: FilterConfiguration) -> (filter: DomainFilter, errors: [String]) {
         var errors: [String] = []
-        var sources: [FilterSource] = []
+        var sources: [FilterSource] = configuration.enabledBuiltInSets.map(\.filterSource)
         for list in configuration.lists where list.isEnabled {
             do {
                 let set = try CompactDomainSet(contentsOf: listURL(id: list.id))
@@ -160,69 +171,52 @@ public final class SharedContainer: @unchecked Sendable {
 
     // MARK: Events
 
-    // The log is bounded so it cannot grow without limit on disk. Trimming re-reads the whole
-    // file, which is why the threshold stays small: 1 MB is well within the extension's memory
-    // budget, and the newest few thousand events are enough for the app's query log.
-    static let maxEventFileSize = 1024 * 1024
-    static let eventsKeptAfterTrim = 3000
+    /// Size above which an append trims `events.jsonl` (1 MB): small enough for the extension's
+    /// memory budget during a trim, large enough for a few thousand detailed events.
+    package static let maxEventFileSize = 1024 * 1024
+    /// Bytes kept by a trim (512 KB, newest whole lines). Half of `maxEventFileSize`, so a trim
+    /// runs about once every 512 KB of new events instead of on every flush.
+    package static let eventFileSizeAfterTrim = 512 * 1024
 
-    /// Appends events to `events.jsonl`, one JSON object per line, then trims the file if it
-    /// grew beyond `maxEventFileSize`.
-    ///
-    /// The extension calls this with batches (on every status flush) rather than per query, to
-    /// limit disk writes. Failures are ignored: logging must never disrupt filtering.
-    public func appendEvents(_ events: [QueryEvent]) {
-        guard !events.isEmpty else { return }
-        let encoder = JSONEncoder()
-        var chunk = Data()
-        for event in events {
-            guard let line = try? encoder.encode(event) else { continue }
-            chunk.append(line)
-            chunk.append(0x0A)
-        }
-        let fm = FileManager.default
-        // Appending through a file handle avoids rewriting the whole log for every batch.
-        if !fm.fileExists(atPath: eventsURL.path) {
-            try? chunk.write(to: eventsURL, options: .atomic)
-        } else if let handle = try? FileHandle(forWritingTo: eventsURL) {
-            defer { try? handle.close() }
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: chunk)
-        }
-        trimEventsIfNeeded()
+    /// The event log; see `EventLog` for the format and the trimming rule.
+    var eventLog: EventLog {
+        EventLog(url: eventsURL, maxSize: Self.maxEventFileSize, keepSize: Self.eventFileSizeAfterTrim)
     }
 
-    /// Reads the most recent events, newest first.
+    /// Appends events to `events.jsonl`, one JSON object per line. When the file grows beyond
+    /// 1 MB it is rewritten atomically with only its newest ~512 KB (whole lines).
+    ///
+    /// The extension calls this with batches (on every status flush, from its I/O queue) rather
+    /// than per query, to limit disk writes. Failures are ignored: logging must never disrupt
+    /// filtering.
+    public func appendEvents(_ events: [QueryEvent]) {
+        eventLog.append(events)
+    }
+
+    /// Reads the most recent events, newest first. Reads only the tail of the file.
     ///
     /// Lines that cannot be decoded (for example a line cut short by a crash) are skipped, so the
     /// result may hold fewer than `limit` events.
     ///
     /// - Parameter limit: Maximum number of lines to read from the end of the log.
     public func recentEvents(limit: Int) -> [QueryEvent] {
-        guard let data = try? Data(contentsOf: eventsURL) else { return [] }
-        let decoder = JSONDecoder()
-        let lines = data.split(separator: 0x0A)
-        return lines.suffix(limit).reversed().compactMap { try? decoder.decode(QueryEvent.self, from: Data($0)) }
+        eventLog.recent(limit: limit)
+    }
+
+    /// Incremental read: the events written after `cursor`, newest first.
+    ///
+    /// Pass `nil` the first time, then the cursor returned by the previous call. When the cursor
+    /// is `nil` or no longer matches the file (trimmed, cleared, recreated), the newest `limit`
+    /// events are returned with `reset == true`: replace what you hold. Otherwise only the new
+    /// complete lines are read (`reset == false`): prepend them. A line still being written is
+    /// returned by a later call. Safe to call from any thread.
+    public func readEvents(after cursor: EventLogCursor?, limit: Int)
+        -> (events: [QueryEvent], cursor: EventLogCursor, reset: Bool) {
+        eventLog.read(after: cursor, limit: limit)
     }
 
     /// Deletes the event log. The extension recreates it with its next batch.
     public func clearEvents() {
-        try? FileManager.default.removeItem(at: eventsURL)
-    }
-
-    /// Keeps only the newest `eventsKeptAfterTrim` lines once the file exceeds `maxEventFileSize`.
-    /// Trimming to a count well below the threshold means it runs rarely, not on every append.
-    private func trimEventsIfNeeded() {
-        guard let size = (try? FileManager.default.attributesOfItem(atPath: eventsURL.path))?[.size] as? Int,
-              size > Self.maxEventFileSize,
-              let data = try? Data(contentsOf: eventsURL)
-        else { return }
-        let kept = data.split(separator: 0x0A).suffix(Self.eventsKeptAfterTrim)
-        var out = Data()
-        for line in kept {
-            out.append(contentsOf: line)
-            out.append(0x0A)
-        }
-        try? out.write(to: eventsURL, options: .atomic)
+        eventLog.clear()
     }
 }

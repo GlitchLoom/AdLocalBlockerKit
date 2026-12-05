@@ -10,6 +10,16 @@ import BlockerKit
         #expect(throws: Never.self) { try configuration.block("Ads.Example.com") }
         #expect(configuration.customBlocked == ["ads.example.com"])
         #expect(BlockResponseMode.allCases.count == 2)
+        // Fix 3: the deadline answer is visible through `import BlockerKit` alone.
+        var deadline: DeadlineResponse = configuration.deadlineResponse
+        #expect(deadline == .silence)
+        deadline = .servfail
+        #expect(DeadlineResponse.allCases.contains(deadline))
+        // Fix 3, upstream list: configuration and status fields visible through BlockerKit.
+        #expect(configuration.upstreams == [configuration.upstreamDNS])
+        var status = TunnelStatus(startedAt: Date())
+        status.activeUpstream = "1.0.0.1"
+        #expect(status.upstreamFailovers == 0)
         #expect(TunnelState.connected.isActive)
         #expect(!TunnelState.disconnected.isActive)
         _ = schedule

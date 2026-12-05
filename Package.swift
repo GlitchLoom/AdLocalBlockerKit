@@ -9,10 +9,20 @@ import PackageDescription
 //
 // Internal layers:
 //   BlockerCore      pure Swift, no I/O: rules, compact lists, schedules, DNS protocol.
-//   BlockerPlatform  App Group storage, configuration, events, tunnel logic, upstream DNS, list compilation.
+//   BlockerResolver  upstream DNS forwarding: datagram transports (NWConnection), UDP resolver, TCP retry.
+//   BlockerStorage   App Group files and models: configuration (+ editing), status, event log,
+//                    list compilation and download. Used by the app (through BlockerKit) and the tunnel.
+//   BlockerPlatform  tunnel logic (DNSTunnelCore, DNSRequestProcessor), memory footprint.
 //
-// Rules: BlockerCore depends on nothing; BlockerPlatform only on BlockerCore;
-// BlockerKit and BlockerTunnel are the only targets that import NetworkExtension.
+// Test-only targets (never products):
+//   BlockerTestSupport     packet builders, a fake DNS server and a fake datagram transport
+//                          shared by the test targets.
+//   BlockerBenchmarkTests  reproducible measurements; skipped unless BENCHMARKS=1.
+//
+// Rules: BlockerCore depends on nothing; BlockerResolver and BlockerStorage only on BlockerCore;
+// BlockerPlatform on BlockerStorage, BlockerResolver and BlockerCore; BlockerKit on BlockerStorage
+// and BlockerCore (the app never links the tunnel core); BlockerTunnel on BlockerPlatform and
+// BlockerStorage. BlockerKit and BlockerTunnel are the only targets that import NetworkExtension.
 let package = Package(
     name: "ADLocalBlockerKit",
     platforms: [.iOS(.v17), .macOS(.v14)],
@@ -22,12 +32,26 @@ let package = Package(
     ],
     targets: [
         .target(name: "BlockerCore", exclude: ["CLAUDE.md"]),
-        .target(name: "BlockerPlatform", dependencies: ["BlockerCore"], exclude: ["CLAUDE.md"]),
-        .target(name: "BlockerKit", dependencies: ["BlockerCore", "BlockerPlatform"], exclude: ["CLAUDE.md"]),
-        .target(name: "BlockerTunnel", dependencies: ["BlockerPlatform"], exclude: ["CLAUDE.md"]),
+        .target(name: "BlockerResolver", dependencies: ["BlockerCore"], exclude: ["CLAUDE.md"]),
+        .target(name: "BlockerStorage", dependencies: ["BlockerCore"], exclude: ["CLAUDE.md"]),
+        .target(name: "BlockerPlatform", dependencies: ["BlockerCore", "BlockerStorage", "BlockerResolver"],
+                exclude: ["CLAUDE.md"]),
+        .target(name: "BlockerKit", dependencies: ["BlockerCore", "BlockerStorage"], exclude: ["CLAUDE.md"]),
+        .target(name: "BlockerTunnel", dependencies: ["BlockerPlatform", "BlockerStorage"], exclude: ["CLAUDE.md"]),
+
+        // Test-only helpers: a regular target so any test target can depend on it, never a product.
+        .target(name: "BlockerTestSupport", dependencies: ["BlockerCore", "BlockerResolver"],
+                path: "Tests/BlockerTestSupport"),
 
         .testTarget(name: "BlockerCoreTests", dependencies: ["BlockerCore"]),
-        .testTarget(name: "BlockerPlatformTests", dependencies: ["BlockerPlatform", "BlockerCore"]),
-        .testTarget(name: "BlockerKitTests", dependencies: ["BlockerKit"]),
+        .testTarget(name: "BlockerResolverTests", dependencies: ["BlockerResolver", "BlockerCore", "BlockerTestSupport"]),
+        .testTarget(name: "BlockerStorageTests", dependencies: ["BlockerStorage", "BlockerCore"]),
+        .testTarget(name: "BlockerPlatformTests",
+                    dependencies: ["BlockerPlatform", "BlockerStorage", "BlockerResolver", "BlockerCore",
+                                   "BlockerTestSupport"]),
+        .testTarget(name: "BlockerKitTests", dependencies: ["BlockerKit", "BlockerStorage"]),
+        .testTarget(name: "BlockerBenchmarkTests",
+                    dependencies: ["BlockerPlatform", "BlockerStorage", "BlockerResolver", "BlockerCore",
+                                   "BlockerTestSupport"]),
     ]
 )

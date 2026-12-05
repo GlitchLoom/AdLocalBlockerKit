@@ -1,6 +1,6 @@
 import Foundation
 import Combine
-import BlockerPlatform
+import BlockerStorage
 
 /// The single entry point of the SDK for the app.
 ///
@@ -18,7 +18,8 @@ import BlockerPlatform
 /// ```
 ///
 /// Threading: the class is `@MainActor`; call it from the main actor and observe its
-/// `@Published` properties from SwiftUI. Heavy work (list compilation) runs off the main actor.
+/// `@Published` properties from SwiftUI. Heavy work (list compilation, reading and decoding the
+/// telemetry files in `refresh()`) runs off the main actor; only the results are published on it.
 ///
 /// Every configuration change follows the same path: the edit is applied to a copy of
 /// `configuration`, `revision` is incremented, `config.json` is written atomically to the App
@@ -43,14 +44,26 @@ public final class BlockerClient: ObservableObject {
 
     /// The options the client was created with.
     public let options: BlockerOptions
-    /// Maximum number of events loaded by `refresh()`. Larger values cost more memory and
-    /// decoding time on the main actor.
+    /// Maximum number of events kept in `recentEvents`. Larger values cost more memory and a
+    /// longer first read (decoding runs off the main actor). A new value applies from the next
+    /// refresh, which then rereads the tail of the log.
     public var recentEventsLimit = 1000
 
     private let container: SharedContainer
     private let tunnel: TunnelController
     private let downloader: ListDownloader
     private var refreshTimer: Timer?
+    /// Events shown and the event-log cursor, so a refresh reads only new lines.
+    private var eventFeed = RecentEventsFeed()
+    /// The refresh in progress, if any. At most one runs at a time.
+    private var refreshTask: Task<Void, Never>?
+    /// Set when `refresh()` is called while a refresh is running: it runs once more afterwards.
+    private var refreshRequested = false
+    /// Incremented by `clearEvents()`: a read started before it is discarded.
+    private var eventsGeneration = 0
+    /// For tests: runs off the main actor after each refresh has read the files, before the
+    /// result is published.
+    var afterRefreshRead: (@Sendable () -> Void)?
 
     /// Opens the App Group, loads the saved configuration and the latest telemetry.
     ///
@@ -59,10 +72,17 @@ public final class BlockerClient: ObservableObject {
     /// - Parameter options: The app's identifiers and names.
     /// - Throws: `BlockerError.appGroupUnavailable` if the App Group cannot be opened (empty
     ///   identifier or missing entitlement).
-    public init(options: BlockerOptions) throws {
+    /// The status is available right after `init`; `recentEvents` is filled by a refresh started
+    /// here, off the main actor (await `refreshNow()` to wait for it).
+    public convenience init(options: BlockerOptions) throws {
         guard let container = SharedContainer(appGroupIdentifier: options.appGroupIdentifier) else {
             throw BlockerError.appGroupUnavailable(options.appGroupIdentifier)
         }
+        self.init(options: options, container: container)
+    }
+
+    /// Internal so tests can point the client at a temporary directory (no App Group on macOS).
+    init(options: BlockerOptions, container: SharedContainer) {
         self.options = options
         self.container = container
         self.configuration = container.loadConfiguration()
@@ -70,6 +90,8 @@ public final class BlockerClient: ObservableObject {
                                        displayName: options.vpnDisplayName)
         self.downloader = ListDownloader(userAgent: options.userAgent)
         tunnel.onStateChange = { [weak self] state in self?.tunnelState = state }
+        // One small JSON file: read synchronously so the status is there from the start.
+        self.extensionStatus = container.loadStatus()
         refresh()
     }
 
@@ -156,15 +178,18 @@ public final class BlockerClient: ObservableObject {
     /// ```
     ///
     /// - Parameters:
-    ///   - id: Stable identifier; a random UUID by default.
+    ///   - id: Stable identifier; a random UUID by default. Must not start with `"builtin."`
+    ///     (reserved for `BuiltInDomainSet`).
     ///   - name: Display name, used only when the list is new.
     ///   - text: The list content.
     ///   - source: Where the list came from (a URL string, `"bundle"`, …), stored for display and updates.
     /// - Returns: The saved list entry, with domain and exception counts.
-    /// - Throws: File-system errors while writing the list or the configuration.
+    /// - Throws: `ReservedListIDError` for an id starting with `"builtin."` (nothing is compiled
+    ///   or written), file-system errors while writing the list or the configuration.
     @discardableResult
     public func installList(id: String = UUID().uuidString, name: String, text: String,
                             source: String? = nil) async throws -> ListConfiguration {
+        try FilterConfiguration.validateListID(id)
         let compiled = await Task.detached(priority: .userInitiated) { ListCompiler.compile(text) }.value
         return try install(compiled, id: id, name: name, source: source)
     }
@@ -175,10 +200,12 @@ public final class BlockerClient: ObservableObject {
     /// `installList(id:name:text:source:)` for what happens after the download.
     ///
     /// - Returns: The saved list entry; its `source` is the URL.
-    /// - Throws: `ListDownloadError` (`insecureURL`, `httpStatus`, `emptyResponse` also for bodies
-    ///   above the size limit), `URLError` for network failures, or file-system errors.
+    /// - Throws: `ReservedListIDError` for an id starting with `"builtin."` (before any download),
+    ///   `ListDownloadError` (`insecureURL`, `httpStatus`, `emptyResponse` also for bodies above
+    ///   the size limit), `URLError` for network failures, or file-system errors.
     @discardableResult
     public func installList(id: String = UUID().uuidString, name: String, from url: URL) async throws -> ListConfiguration {
+        try FilterConfiguration.validateListID(id)
         let text = try await downloader.download(url)
         return try await installList(id: id, name: name, text: text, source: url.absoluteString)
     }
@@ -237,24 +264,89 @@ public final class BlockerClient: ObservableObject {
 
     /// Chooses how blocked queries are answered (null IP or NXDOMAIN).
     public func setResponseMode(_ mode: BlockResponseMode) throws { try commit { $0.responseMode = mode } }
-    /// Sets the resolver allowed queries are forwarded to (plain DNS over UDP/53), e.g. `"9.9.9.9"`.
+    /// Sets a single resolver allowed queries are forwarded to (plain DNS over UDP/53), e.g.
+    /// `"9.9.9.9"`. Replaces the whole list: fallbacks set with `setUpstreams(_:)` are removed.
     ///
     /// - Throws: `ConfigurationError.invalidUpstream` if empty or containing spaces.
     public func setUpstreamDNS(_ host: String) throws { try commit { try $0.setUpstreamDNS(host) } }
+    /// Sets the resolvers allowed queries are forwarded to, in order: the primary first, then
+    /// fallbacks the tunnel switches to when the active one stops answering (3 failed queries in
+    /// a row), returning to the primary once a probe shows it answers again (at most every 30 s).
+    ///
+    /// Only these resolvers are ever contacted: the SDK has no fallback of its own, and with a
+    /// single entry nothing is sent anywhere else. Offering a fallback is the app's (or the
+    /// user's) choice; a second address of the same provider keeps the same privacy policy:
+    ///
+    /// ```swift
+    /// try blocker.setUpstreams(["1.1.1.1", "1.0.0.1"])           // Cloudflare
+    /// try blocker.setUpstreams(["9.9.9.9", "149.112.112.112"])   // Quad9
+    /// ```
+    ///
+    /// Entries are trimmed; duplicates are removed. Read the list back from
+    /// `configuration.upstreams`; `extensionStatus?.activeUpstream` tells which one is in use.
+    ///
+    /// - Throws: `ConfigurationError.invalidUpstream` with the offending entry if one is empty or
+    ///   contains spaces, or with `""` for an empty list.
+    public func setUpstreams(_ hosts: [String]) throws { try commit { try $0.setUpstreams(hosts) } }
     /// When enabled, allowed queries are logged too, not only blocks and failures. Logs stay on
     /// the device.
     public func setLogAllQueries(_ enabled: Bool) throws { try commit { $0.logAllQueries = enabled } }
+    /// Chooses what an app gets when the resolver does not answer in time (after the tunnel's
+    /// own retransmissions) or cannot be reached: nothing (`.silence`, the default: the system
+    /// resolver retries after about a second) or an immediate SERVFAIL (`.servfail`: apps fail
+    /// fast, but the system may cache the failure for a short while).
+    public func setDeadlineResponse(_ response: DeadlineResponse) throws {
+        try commit { $0.setDeadlineResponse(response) }
+    }
+
+    // MARK: - Coverage
+
+    /// CNAME uncloaking (on by default): when the resolver's answer for an allowed name is an
+    /// alias (CNAME) of a blocked name, as trackers disguised under a site's own subdomain do,
+    /// the app gets the block answer instead. Uses only the answer already received. An "always
+    /// allow" rule for the queried name still wins. Such blocks are logged with
+    /// `QueryEvent.cnameTarget` and counted in `TunnelStatus.blockedViaCNAME`.
+    public func setCNAMEUncloaking(_ enabled: Bool) throws { try commit { $0.setCNAMEUncloaking(enabled) } }
+
+    /// Enables or disables one of the SDK's built-in coverage sets. Their blocks are always
+    /// answered with NXDOMAIN, whatever `responseMode`, and reported with the set's id as
+    /// `QueryEvent.reason` (map it with `BuiltInDomainSet(listID:)`). "Always allow" and custom
+    /// rules still win over them.
+    ///
+    /// - `.firefoxCanary` (on by default): Firefox's signal to keep using the system DNS. Harmless.
+    /// - `.dohResolvers` (off by default): host names of public DNS-over-HTTPS resolvers, so apps
+    ///   that resolve names on their own fall back to the system DNS. **Can break apps that
+    ///   require their own DNS**: offer it as an explicit option.
+    /// - `.privateRelay` (off by default): disables iCloud Private Relay so Safari's DNS passes
+    ///   through the filter. **It removes a privacy protection from the user**: enable it only on
+    ///   the user's explicit, informed choice, never by default.
+    public func setBuiltInSet(_ set: BuiltInDomainSet, enabled: Bool) throws {
+        try commit { $0.setBuiltInSet(set, enabled: enabled) }
+    }
 
     // MARK: - Telemetry
 
-    /// Reloads extension status and query log from the App Group.
+    /// Reloads extension status and query log from the App Group, without blocking the caller.
     ///
-    /// Synchronous file reads on the main actor: cheap for the default `recentEventsLimit`.
+    /// Files are read and decoded off the main actor; `extensionStatus` and `recentEvents` are
+    /// then published on it. Only the events written since the previous refresh are read (a
+    /// cursor on the log); after a trim or a clear the newest `recentEventsLimit` are read again.
+    /// Calls made while a refresh is running are coalesced into one more refresh afterwards, so
+    /// a timer can never stack reads. Await `refreshNow()` to know when the result is published.
     public func refresh() {
-        extensionStatus = container.loadStatus()
-        recentEvents = container.recentEvents(limit: recentEventsLimit)
+        if refreshTask != nil {
+            refreshRequested = true
+            return
+        }
+        refreshTask = Task { [weak self] in await self?.runRefreshes() }
     }
 
+    /// Same as `refresh()`, returning once the result (including any refresh requested
+    /// meanwhile) has been published.
+    public func refreshNow() async {
+        refresh()
+        await refreshTask?.value
+    }
     /// Calls `refresh()` periodically while the app is visible.
     ///
     /// Replaces any previous timer. Call `stopAutoRefresh()` when the UI goes to the background,
@@ -275,14 +367,45 @@ public final class BlockerClient: ObservableObject {
         refreshTimer = nil
     }
 
-    /// Deletes the query log from the App Group and refreshes. Counters in `extensionStatus` are
-    /// not reset.
+    /// Deletes the query log from the App Group, empties `recentEvents` and refreshes. Counters
+    /// in `extensionStatus` are not reset. A refresh already reading when this is called has its
+    /// events discarded.
     public func clearEvents() {
         container.clearEvents()
+        eventsGeneration += 1
+        eventFeed = RecentEventsFeed()
+        if !recentEvents.isEmpty { recentEvents = [] }
         refresh()
     }
 
     // MARK: - Private
+
+    /// Runs refreshes until no new one was requested. On the main actor except for the read.
+    private func runRefreshes() async {
+        repeat {
+            refreshRequested = false
+            let generation = eventsGeneration
+            let limit = max(0, recentEventsLimit)
+            let cursor = eventFeed.cursor(forLimit: limit)
+            let container = container
+            let afterRead = afterRefreshRead
+            let (status, read) = await Task.detached(priority: .utility) {
+                let result = (container.loadStatus(), container.readEvents(after: cursor, limit: limit))
+                afterRead?()
+                return result
+            }.value
+            if status != extensionStatus { extensionStatus = status }
+            // `clearEvents()` ran during the read: its result describes a deleted log.
+            guard generation == eventsGeneration else {
+                refreshRequested = true
+                continue
+            }
+            if eventFeed.apply(read.events, cursor: read.cursor, reset: read.reset, limit: limit) {
+                recentEvents = eventFeed.events
+            }
+        } while refreshRequested
+        refreshTask = nil
+    }
 
     private func install(_ compiled: CompiledList, id: String, name: String, source: String?) throws -> ListConfiguration {
         // Files first, then the configuration: the extension only looks for lists the
@@ -290,7 +413,7 @@ public final class BlockerClient: ObservableObject {
         try container.install(compiled, id: id)
         let entry = ListConfiguration(id: id, name: name, domainCount: compiled.domains.count,
                                       exceptionCount: compiled.exceptions.count, source: source)
-        try commit { $0.upsertList(entry) }
+        try commit { try $0.upsertList(entry) }
         // Return the merged entry: for an existing id, upsert kept the user's name and state.
         return configuration.list(id: id) ?? entry
     }

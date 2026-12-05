@@ -1,6 +1,6 @@
 import Foundation
 @preconcurrency import NetworkExtension
-import BlockerPlatform
+import BlockerStorage
 
 /// Manages the VPN profile (`NETunnelProviderManager`) on behalf of the app.
 ///
